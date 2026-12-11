@@ -14,10 +14,6 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 from zipfile import ZipFile
-from transport_diagnostics import TutorialTransportDiagnostics
-from levelup import LevelUpWalker
-from tutorial import (WALK_TASKS, normalize, npc_answer, walk_target,
-                      slava_map_target, slava_interaction_ready, kiosk_marker)
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".bbot"
@@ -196,7 +192,17 @@ def is_tutorial_confirmation(dialog):
 
 
 def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False):
+    global TutorialTransportDiagnostics, LevelUpWalker
+    global WALK_TASKS, normalize, npc_answer, walk_target, slava_map_target
+    global slava_interaction_ready, kiosk_marker
     tutorial = mode == "auto" and tutorial
+    # CBT-2 does not load tutorial/LevelUP helpers into every worker process.
+    if tutorial:
+        from transport_diagnostics import TutorialTransportDiagnostics
+        from tutorial import (WALK_TASKS, normalize, npc_answer, walk_target,
+                              slava_map_target, slava_interaction_ready, kiosk_marker)
+    if levelup:
+        from levelup import LevelUpWalker
     sys.path.insert(0, str(ENGINE))
     from bot import Bot
     from core import logger
@@ -255,7 +261,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     tutorial_npc = None
     tutorial_npc_answered = None
     tutorial_trace = deque(maxlen=80)
-    transport_diagnostics = TutorialTransportDiagnostics()
+    transport_diagnostics = TutorialTransportDiagnostics() if tutorial else None
     npc_keys = set()
     frozen = None
     checkpoint = None
@@ -345,6 +351,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onShowChat", sync=True)
     def on_chat(api, message):
+        if cbt2:
+            return
         nonlocal server_queue, server_queue_text
         with lock:
             mm_scan(message)
@@ -363,11 +371,15 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("OnGameText", sync=True)
     def on_game_text(api, style, duration, text):
+        if cbt2:
+            return
         with lock:
             recent_text.append("GameText: " + clean(text))
 
     @emitter.on("onShowDialog", sync=True)
     def on_dialog(api, dialog_id, style, title, info, button1, button2):
+        if cbt2:
+            return
         set_screen("Диалог", f"{title or ''}\n{info or ''}", (button1, button2))
         with lock:
             if mm["enabled"] and mm["account_id"] is None:
@@ -383,22 +395,30 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("OnShowTextDraw", sync=True)
     def on_textdraw(api, textdraw_id, info):
+        if cbt2:
+            return
         with lock:
             textdraws[textdraw_id] = (clean(info.get("text")), bool(info.get("selectable")))
 
     @emitter.on("OnTextDrawSetString", sync=True)
     def on_textdraw_update(api, textdraw_id, text):
+        if cbt2:
+            return
         with lock:
             if textdraw_id in textdraws:
                 textdraws[textdraw_id] = (clean(text), textdraws[textdraw_id][1])
 
     @emitter.on("onHideTextDraw", sync=True)
     def on_textdraw_hide(api, textdraw_id):
+        if cbt2:
+            return
         with lock:
             textdraws.pop(textdraw_id, None)
 
     @emitter.on("onNpcDialog", sync=True)
     def on_npc(api, name, text, model, choices):
+        if cbt2:
+            return
         nonlocal tutorial_npc
         labels = [f"{item.get('text') or '(без названия)'} (ID {item.get('key')})"
                   for item in choices if isinstance(item, dict)]
@@ -412,24 +432,34 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onDialogNPC", sync=True)
     def on_npc_line(api, duration, text, origin):
+        if cbt2:
+            return
         set_screen("Реплика NPC", text)
 
     @emitter.on("onNotification", sync=True)
     def on_notification(api, text, button, has_button):
+        if cbt2:
+            return
         set_screen("Уведомление", text, (button,) if has_button else ())
 
     @emitter.on("onCallNotification", sync=True)
     def on_call_notification(api, header, text, button, notification_type):
+        if cbt2:
+            return
         set_screen("Боковое уведомление", f"{header}\n{text}", (button,))
 
     @emitter.on("OnFreeze", sync=True)
     def on_freeze(api, value):
+        if cbt2:
+            return
         nonlocal frozen
         with lock:
             frozen = bool(value)
 
     @emitter.on("OnSetCheckpoint", sync=True)
     def on_checkpoint(api, x, y, z, radius):
+        if cbt2:
+            return
         nonlocal checkpoint
         with lock:
             checkpoint = [x, y, z, radius]
@@ -438,12 +468,16 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("OnDisableCheckpoint", sync=True)
     def on_checkpoint_off(api):
+        if cbt2:
+            return
         nonlocal checkpoint
         with lock:
             checkpoint = None
 
     @emitter.on("OnSetRaceCheckpoint", sync=True)
     def on_race_checkpoint(api, checkpoint_type, position, next_position, radius):
+        if cbt2:
+            return
         nonlocal race_checkpoint
         with lock:
             race_checkpoint = {"type": checkpoint_type, "position": list(position),
@@ -453,12 +487,16 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("OnDisableRaceCheckpoint", sync=True)
     def on_race_checkpoint_off(api):
+        if cbt2:
+            return
         nonlocal race_checkpoint
         with lock:
             race_checkpoint = None
 
     @emitter.on("onSetMapIcon", sync=True)
     def on_map_icon(api, icon_id, xyz, marker_type, style):
+        if cbt2:
+            return
         with lock:
             marker = {"position": list(xyz), "type": marker_type, "style": style}
             if tutorial and map_icons.get(icon_id) != marker:
@@ -467,17 +505,23 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onRemoveMapIcon", sync=True)
     def on_map_icon_off(api, icon_id):
+        if cbt2:
+            return
         with lock:
             map_icons.pop(icon_id, None)
 
     @emitter.on("OnOpenInventory", sync=True)
     def on_inventory(api, items, skin):
+        if cbt2:
+            return
         nonlocal inventory
         with lock:
             inventory = clean(json.dumps(items, ensure_ascii=False))
 
     @emitter.on("OnCoordMoveEnd", sync=True)
     def on_move_end(api, movement, state):
+        if cbt2:
+            return
         with lock:
             note("Движение завершено: " + clean(state))
             if tutorial:
@@ -485,6 +529,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onQuestTask", sync=True)
     def on_quest(api, text):
+        if cbt2:
+            return
         nonlocal tutorial_seen, tutorial_quest_active, tutorial_task
         nonlocal tutorial_walk_attempted, tutorial_walk_state
         set_screen("Задание", text)
@@ -522,6 +568,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onReceiveRPC", sync=True)
     def on_unknown_rpc(api, rpc_id, payload):
+        if cbt2:
+            return
         if not tutorial or type(rpc_id) is not int or rpc_id in RPC_PARSERS:
             return
         with lock:
@@ -537,11 +585,15 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onSendJSON", key=InterfaceID.CINEMATIC, sync=True)
     def on_cinematic_stop_queued(api, interface_id, data):
+        if cbt2:
+            return
         if tutorial and data == {"t": 1}:
             transport_diagnostics.mark("cinematic_stop", "queued_at")
 
     @emitter.on("onReceiveJSON", sync=True)
     def on_ui(api, interface_id, data):
+        if cbt2:
+            return
         nonlocal tutorial_quest_active, tutorial_task, tutorial_npc
         nonlocal tutorial_walk_attempted, tutorial_walk_state
         if interface_id == InterfaceID.AUTH or not isinstance(data, dict):
@@ -647,6 +699,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onReceiveJSON", key=InterfaceID.SPAWN_SELECT, sync=True)
     def on_spawn_menu(api, interface_id, data):
+        if cbt2:
+            return
         nonlocal spawn_options
         if not isinstance(data, dict):
             return
@@ -660,6 +714,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onSpawn", sync=True)
     def on_spawn(api):
+        if cbt2:
+            return
         nonlocal spawn_queued, spawn_options
         with lock:
             spawn_queued = True
@@ -668,6 +724,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("OnSetPosition", sync=True)
     def on_position(api, x, y, z):
+        if cbt2:
+            return
         nonlocal server_position
         with lock:
             server_position = [x, y, z]
@@ -680,6 +738,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onCinematic", sync=True)
     def on_cinematic(api, name):
+        if cbt2:
+            return
         nonlocal tutorial_seen
         with lock:
             if str(name).casefold().startswith("cin_ftue"):
@@ -895,6 +955,19 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         elif now - last_snapshot_at < (5.0 if walker is not None else 3.0):
             return
         last_snapshot_at = now
+        if cbt2:
+            # CBT-2 only needs a compact connection state; skip the large diagnostic snapshot.
+            minimal = json.dumps({"state": state, "in_world": state in ("authenticated", "submitted")},
+                                 separators=(",", ":"))
+            if minimal != last_report:
+                state_tmp = state_path.with_suffix(".tmp")
+                state_tmp.write_text(minimal)
+                state_tmp.replace(state_path)
+                tmp = status.with_suffix(".tmp")
+                tmp.write_text(minimal)
+                tmp.replace(status)
+                last_report = minimal
+            return
         tmp = status.with_suffix(".tmp")
         with lock:
             details = {"state": state, "in_world": in_world, "failure": last_failure, "spawn_options": spawn_options,
@@ -946,7 +1019,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         try:
             bot = HeadlessBot(
                 account["ip"], account["port"], account["nick"],
-                sync_scheduler=PlayerSyncScheduler(), fps=20 if (levelup or cbt2) else 50,
+                sync_scheduler=PlayerSyncScheduler(), fps=10 if cbt2 else 20 if levelup else 50,
                 proxy_address=proxy,
                 json_ui=JsonUIConfig(console_output=False),
                 registration=RegistrationConfig(
@@ -1028,6 +1101,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         with lock:
                             note("Выбор спавна отклонён: ID не подтверждён меню")
                 auth_state = bot.session.registration.status()["state"]
+                if cbt2:
+                    report(auth_state)
+                    time.sleep(2)
+                    continue
                 if auth_state in ("authenticated", "submitted") and world_seen:
                     with lock:
                         server_queue = False
