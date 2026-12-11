@@ -8,6 +8,7 @@ import time
 import os
 import re
 import secrets
+from pathlib import Path
 from ipaddress import IPv4Address, AddressValueError
 from subprocess import TimeoutExpired
 from urllib.parse import urlsplit
@@ -27,7 +28,7 @@ def allowed(update):
 
 
 DEFAULT_MAX = 3000
-CBT2_MAX = 900
+CBT2_MAX = 200
 
 
 def max_bots():
@@ -470,13 +471,15 @@ async def begin_mode(update, context, mode):
         await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
         return
     context.user_data.clear()
+    if mode != "cbt2":
+        context.bot_data.pop("cbt2_local", None)
     if mode == "register":
         context.user_data.update(step="reg_endpoint", mode="auto", register=True, accounts=[])
         await show_screen(update, "Введите IP:Port сервера (например, 80.66.82.51:5125):", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
         return
     if mode == "cbt2":
-        context.user_data.update(step="count", mode="auto", cbt2=True, register=True, accounts=[])
-        await show_screen(update, "🧪 CBT-2\n\nСервер фиксирован: 80.66.82.19:7030\nНики и пароли новых аккаунтов будут сохранены в accounts.json.\n\nСколько ботов запустить? (1–900)", reply_markup=keyboard([[ ("↩ Отмена", "menu")]]))
+        context.user_data.update(step="count", mode="auto", cbt2=True, accounts=[])
+        await show_screen(update, "🧪 CBT-2\n\nЛокальный тест памяти (без игровых подключений и регистрации).\nЛимит адресного пространства: 4 МиБ на процесс.\n\nСколько тестовых клиентов запустить? (1–200)", reply_markup=keyboard([[ ("↩ Отмена", "menu")]]))
         return
     if mode == "levelup":
         context.user_data.update(step="lvl_endpoint", mode="levelup")
@@ -504,13 +507,7 @@ async def set_count(update, context, value):
         return
     data.update(count=int(value), accounts=[])
     if data.get("cbt2"):
-        data.update(ip="80.66.82.19", port=7030)
-        used = set()
-        for _ in range(data["count"]):
-            nick = rakbot.random_nick(data["ip"], data["port"], used)
-            used.add(nick.casefold())
-            data["accounts"].append((nick, None))
-        await launch_accounts(update, context)
+        await launch_cbt2_local(update, context, data["count"])
         return
     data["step"] = "ip"
     await show_screen(update, "Введите IP-адрес игрового сервера (например, 80.66.82.51):", reply_markup=keyboard([[ ("↩ Назад", "menu")]]))
@@ -718,97 +715,79 @@ def reg_summary(reg):
     )
 
 
-async def run_cbt2_batch(shared, accounts, ip, port, progress):
-    """Стартовать CBT-2 ботов параллельной очередью с шагом 10 секунд.
+def cbt2_local_summary(shared):
+    info = shared.get("cbt2_local", {})
+    result = info.get("result", {})
+    lines = ["🧪 CBT-2 — локальный тест RAM", info.get("state", "Подготовка"),
+             f"Клиенты: {result.get('clients', 0)}/{info.get('count', 0)}",
+             "Лимит адресного пространства: 4 МиБ на процесс"]
+    if result:
+        lines += [f"Измерено: {result['measured']}/{result['clients']}",
+                  f"Максимальный RSS клиента: {result['max_rss_kib']/1024:.2f} МиБ",
+                  f"Суммарный RSS клиентов: {result['rss_kib']/1024:.2f} МиБ",
+                  f"Суммарный PSS клиентов: {result['pss_kib']/1024:.2f} МиБ",
+                  f"RSS управляющего процесса: {result['parent_rss_kib']/1024:.2f} МиБ"]
+    lines.append("Только локальный IPC. Игровые аккаунты не создаются.")
+    return "\n".join(lines)
 
-    После подтверждения входа сохраняем ник/пароль без запроса /mm;
-    соединение оставляем активным.
-    """
-    entries = shared["bots"]
-    total = len(accounts)
-    stagger = 10
-    loop = asyncio.get_running_loop()
 
-    async def publish(header):
-        reg = shared.get("reg") or {}
-        text = (
-            "🧪 CBT-2\n\n" + header + "\n\n"
-            + f"Сервер: {ip}:{port}\nЗапущено: {shared.get('batch_attempted', 0)}/{total}\n"
-            + f"Вошло и сохранено: {reg.get('created', 0)}/{total}\n"
-            + f"Ошибок: {reg.get('failed', 0)}\n"
-            + f"Записей в accounts.json: {registry.count()}"
-        )
+async def launch_cbt2_local(update, context, count):
+    if running(context):
+        await show_screen(update, "Сначала остановите текущий запуск.", reply_markup=menu())
+        return
+    shared = context.bot_data
+    stop_messages(shared)
+    bots(context).clear()
+    context.user_data.clear()
+    shared.update(batch_total=0, batch_attempted=0, stop_launch=False, reg=None,
+                  cbt2_local={"count": count, "state": "Подготовка"})
+    await show_screen(update, "CBT-2: локальный тест. Остановка через меню.", reply_markup=menu())
+    progress = await update.effective_chat.send_message(cbt2_local_summary(shared))
+    shared["launch_task"] = asyncio.create_task(run_cbt2_local(shared, count, progress))
+
+
+async def run_cbt2_local(shared, count, progress):
+    info = shared["cbt2_local"]
+    process = None
+    async def publish():
         try:
-            await progress.edit_text(text)
+            await progress.edit_text(cbt2_local_summary(shared))
         except TelegramError:
             pass
-
-    async def launch_and_watch(number, nick, _password):
-        if number > 1:
-            deadline = loop.time() + stagger * (number - 1)
-            while not shared["stop_launch"] and loop.time() < deadline:
-                await asyncio.sleep(min(1, max(0, deadline - loop.time())))
-        if shared["stop_launch"]:
-            return
-        snapshot = resource_snapshot(shared)
-        if snapshot is not None and snapshot[-1] == 0:
-            shared["stop_launch"] = True
-            await publish("Очередь остановлена: недостаточно свободной RAM с учётом резерва")
-            return
-        shared["batch_attempted"] = number
-        reg = shared.get("reg") or {}
-        reg["current"] = nick
-        await publish(f"Запуск бота #{number} из {total}")
-        try:
-            process, status = await asyncio.to_thread(
-                rakbot.launch, ip, port, nick, "auto", None, None, False, False, False, True
-            )
-        except Exception as exc:
-            logging.getLogger(__name__).error("CBT-2 launch failed: %s", type(exc).__name__)
-            reg["failed"] = reg.get("failed", 0) + 1
-            await publish(f"Не удалось запустить бота #{number}")
-            return
-        entry = {"process": process, "status": status, "nick": nick,
-                 "endpoint": f"{ip}:{port}", "proxy": False, "tutorial_enabled": False,
-                 "cbt2": True}
-        entries[number] = entry
-        timeout = loop.time() + 120
-        saved = False
-        while not shared["stop_launch"] and process.poll() is None and loop.time() < timeout:
-            state = read_state(entry)
-            if state in ("authenticated", "submitted"):
-                try:
-                    profile = json.loads(rakbot.profile_path(ip, port, nick).read_text(encoding="utf-8"))
-                    password = profile.get("password")
-                except (OSError, ValueError, TypeError):
-                    password = None
-                if password:
-                    registry.add(nick, password, None, ip, port, state,
-                                 time.strftime("%d.%m.%Y %H:%M:%S"),
-                                 id_source="not_requested")
-                    reg["created"] = reg.get("created", 0) + 1
-                    saved = True
-                break
-            if state in ("timeout", "closed", "error", "registration_required", "nickname_taken",
-                         "connection_failed", "disconnected", "stopped", "handshake_timeout",
-                         "connection_rejected", "transport_error", "server_timeout"):
-                break
-            await asyncio.sleep(1)
-        if not saved:
-            reg["failed"] = reg.get("failed", 0) + 1
-        await publish(f"Бот #{number}: " + ("вошёл, данные сохранены; соединение оставлено" if saved else "не удалось подтвердить вход"))
-
     try:
-        await asyncio.gather(*(launch_and_watch(n, nick, pw) for n, (nick, pw) in enumerate(accounts, 1)))
-        await publish("Запуск остановлен" if shared["stop_launch"] else "Очередь CBT-2 завершена")
+        binary = Path(__file__).resolve().with_name("cbt2_local-linux-x86_64")
+        process = await asyncio.create_subprocess_exec(str(binary), str(count), "0",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        info["state"] = "Тест запущен"
+        while not shared["stop_launch"]:
+            try:
+                line = await asyncio.wait_for(process.stdout.readline(), timeout=1)
+            except asyncio.TimeoutError:
+                continue
+            if not line:
+                break
+            info["result"] = json.loads(line)
+            await publish()
+        if shared["stop_launch"]:
+            info["state"] = "Остановлено (последнее измерение)"
+        else:
+            await process.wait()
+            info["state"] = f"Тест завершён, код {process.returncode}"
+    except (OSError, ValueError) as exc:
+        info["state"] = f"Ошибка локального теста: {type(exc).__name__}"
     finally:
-        accounts.clear()
+        if process is not None and process.returncode is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+        await publish()
 
 
 async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tutorial=False, cbt2=False):
     if cbt2:
-        await run_cbt2_batch(shared, accounts, ip, port, progress)
-        return
+        raise ValueError("CBT-2 uses the local-only memory test")
     entries = shared["bots"]
     previous = progress.text
 
@@ -1263,6 +1242,9 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE, pag
         await show_screen(update, format_private_status(number, entry), parse_mode="HTML", reply_markup=bot_keyboard(context, number, entry))
         return
     shared = context.bot_data
+    if shared.get("cbt2_local") is not None:
+        await show_screen(update, cbt2_local_summary(shared), reply_markup=menu())
+        return
     if not entries and not shared.get("batch_total"):
         await show_screen(update, "RakBot не запущен. /start — подключение.", reply_markup=menu())
         return
