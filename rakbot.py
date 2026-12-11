@@ -314,11 +314,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 return index
         return None
 
+    from socks5_diagnostics import redact, observe_receive
+
     def clean(value):
-        value = str(value or "").replace(account["password"], "[скрыто]")
-        if proxy:
-            value = value.replace(proxy, "[прокси скрыт]")
-        return value[:1800]
+        return redact(value, account.get("password"), proxy)[:1800]
 
     def set_screen(key, text, choices=()):
         with lock:
@@ -657,19 +656,35 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def note(message):
         events.append(message)
 
+    udp_receive_error = None
+
+    def on_udp_receive_error(reason):
+        nonlocal udp_receive_error
+        with lock:
+            if udp_receive_error != reason:
+                udp_receive_error = reason
+                note("Ошибка UDP-сокета: " + clean(reason))
+
+    if proxy:
+        from samp.proxy import Socks5UDPTransport
+        observe_receive(Socks5UDPTransport, on_udp_receive_error)
+
     def record_failure(code, stage, reason):
         nonlocal network_failure, last_failure
         with lock:
+            detail = {"code": code, "stage": clean(stage), "reason": clean(reason)}
+            note(f"{code}: {detail['stage']} — {detail['reason']}")
+            if (code in ("server_timeout", "handshake_timeout") or stage == "receive") and network_failure in ("transport_error", "connection_rejected"):
+                return
             network_failure = code
-            last_failure = {"code": code, "stage": clean(stage), "reason": clean(reason)}
-            note(f"{code}: {last_failure['stage']} — {last_failure['reason']}")
+            last_failure = detail
 
     @emitter.on("onHandshakeFailed", sync=True)
     def on_handshake_failed(api, stage, reason, ip, port):
         if stage == "transport":
             code = "transport_error"
             if proxy:
-                reason = "Ошибка транспорта при подключении через прокси"
+                reason = "Ошибка транспорта SOCKS5: " + str(reason)
         elif stage == "invalid_password":
             code = "connection_rejected"
         elif str(reason).lower().startswith("no "):
@@ -687,12 +702,18 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onServerTimeout", sync=True)
     def on_server_timeout(api, elapsed, timeout):
-        record_failure("server_timeout", "receive", f"Нет пакетов {elapsed:.1f} с (лимит {timeout:.1f} с)")
+        with lock:
+            socket_error = udp_receive_error
+        reason = f"Нет пакетов {elapsed:.1f} с (лимит {timeout:.1f} с)"
+        if socket_error:
+            reason += "; последняя ошибка UDP: " + socket_error
+        record_failure("transport_error" if socket_error else "server_timeout", "receive", reason)
 
     @emitter.on("onconnect", sync=True)
     def on_connected(api):
-        nonlocal network_failure, last_failure, world_seen
+        nonlocal network_failure, last_failure, world_seen, udp_receive_error
         with lock:
+            udp_receive_error = None
             network_failure = None
             last_failure = None
             world_seen = False
@@ -1036,7 +1057,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         except Exception as exc:
             if not proxy:
                 raise
-            record_failure("transport_error", "proxy", "Не удалось настроить SOCKS5-прокси с UDP: " + type(exc).__name__)
+            record_failure("transport_error", "proxy", "Не удалось настроить SOCKS5-прокси с UDP: " + type(exc).__name__ + ": " + str(exc))
             report("transport_error")
             return 1
         if cbt2:
