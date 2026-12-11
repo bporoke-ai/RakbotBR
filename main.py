@@ -18,7 +18,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 
 import rakbot
 import registry
-from resources import MIB, memory_budget, launch_headroom
+from resources import MIB, memory_budget, launch_headroom, process_memory_kib
 from proxy_check import local_test, configured_test
 
 
@@ -1443,8 +1443,15 @@ def format_status(number, entry):
             lines.append(f"Баланс: {character['money']}")
     if alive:
         rss = process_rss_kib(process.pid)
+        memory = process_memory_kib(process.pid)
+        if memory["rss"] is not None:
+            rss = memory["rss"]
         if rss is not None:
             lines.extend(["", f"📈 RAM (RSS): {rss / 1024:.1f} МиБ"])
+        if memory["pss"] is not None:
+            lines.append(f"RAM с долей общей памяти (PSS): {memory['pss'] / 1024:.1f} МиБ")
+        if memory["uss"] is not None:
+            lines.append(f"Приватная RAM (USS): {memory['uss'] / 1024:.1f} МиБ")
     return "\n".join(lines)
 
 

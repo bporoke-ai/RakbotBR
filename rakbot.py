@@ -3,17 +3,12 @@ import json
 import math
 import os
 import re
-import secrets
 import signal
-import subprocess
 import sys
 import time
 from collections import deque
 from threading import Lock
-from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
-from urllib.request import urlopen
-from zipfile import ZipFile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".bbot"
@@ -24,6 +19,11 @@ ENGINE = DATA / ("PyRakBR-" + REVISION)
 def prepare_engine():
     if (ENGINE / "bot.py").is_file():
         return ENGINE
+    from pathlib import PurePosixPath
+    from tempfile import TemporaryDirectory
+    from urllib.request import urlopen
+    from zipfile import ZipFile
+
     DATA.mkdir(mode=0o700, exist_ok=True)
     with TemporaryDirectory(dir=DATA) as directory:
         temp = Path(directory)
@@ -55,6 +55,7 @@ def profile_path(ip, port, nick):
 
 
 def random_nick(ip, port, used):
+    import secrets
     names = ("Alex", "Mark", "Daniel", "Roman", "Max", "Ivan", "Anton", "Artem", "Leon", "David")
     while True:
         surname = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(8)).capitalize()
@@ -99,6 +100,7 @@ def get_profile(ip, port, nick, password=None):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if password is not None or not path.exists():
         if password is None:
+            import secrets
             password = str(100000 + secrets.randbelow(900000))
         data = read_account(path)
         data.update({"ip": ip, "port": port, "nick": nick, "password": password})
@@ -107,6 +109,7 @@ def get_profile(ip, port, nick, password=None):
 
 
 def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stats=False, levelup=False, cbt2=False):
+    import subprocess
     if cbt2 and (str(ip), int(port)) != ("80.66.82.19", 7030):
         raise ValueError("CBT-2 разрешён только для 80.66.82.19:7030")
     if cbt2:

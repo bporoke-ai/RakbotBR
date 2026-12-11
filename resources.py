@@ -59,3 +59,23 @@ def launch_headroom(budget, rss_kib):
     reserve = max(64 * MIB, limit // 5)
     per_client = max(48 * MIB, max(rss_kib, default=0) * 1024 * 5 // 4)
     return reserve, per_client, max(0, (limit - used - reserve) // per_client)
+
+
+def process_memory_kib(pid, proc=Path('/proc')):
+    """Linux RSS, proportional RSS and private resident pages (KiB).
+
+    Missing or inaccessible counters are None; never substitute a target.
+    Private pages exclude swapped memory and are not the full process cost.
+    """
+    values = {}
+    try:
+        with (proc / str(pid) / 'smaps_rollup').open(encoding='ascii') as f:
+            for line in f:
+                key, sep, rest = line.partition(':')
+                if sep and key in {'Rss', 'Pss', 'Private_Clean', 'Private_Dirty', 'Private_Hugetlb'}:
+                    values[key] = int(rest.split()[0])
+    except (OSError, ValueError, IndexError):
+        return {'rss': None, 'pss': None, 'uss': None}
+    private = (values['Private_Clean'] + values['Private_Dirty'] + values.get('Private_Hugetlb', 0)
+               if 'Private_Clean' in values and 'Private_Dirty' in values else None)
+    return {'rss': values.get('Rss'), 'pss': values.get('Pss'), 'uss': private}
