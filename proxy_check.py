@@ -43,11 +43,11 @@ def check_proxy(url, target, payload, validate):
             tcp.sendall(b"\x05" + bytes([len(methods)]) + methods)
             version, method = read_exact(tcp, 2)
             if version != 5 or method not in methods:
-                raise ValueError()
+                raise ValueError("Метод авторизации не принят")
             if method == 2:
                 tcp.sendall(b"\x01" + bytes([len(user)]) + user + bytes([len(password)]) + password)
                 if read_exact(tcp, 2) != b"\x01\x00":
-                    raise ValueError()
+                    raise ValueError("Логин или пароль отклонён")
             lines.append("✅ SOCKS5 / согласование авторизации")
             stage = "UDP ASSOCIATE"
             tcp.sendall(b"\x05\x03\x00\x01" + b"\x00" * 6)
@@ -78,7 +78,10 @@ def check_proxy(url, target, payload, validate):
                 elapsed = (time.monotonic() - start) * 1000
             lines.append(f"✅ UDP-запрос и ответ: {elapsed:.0f} мс")
     except (OSError, ValueError, UnicodeError) as exc:
-        lines.append(f"❌ {stage}: {type(exc).__name__}")
+        reason = {ConnectionRefusedError: "соединение отклонено", TimeoutError: "тайм-аут", ConnectionError: "соединение закрыто"}.get(type(exc), type(exc).__name__)
+        if isinstance(exc, ValueError) and str(exc) in ("Метод авторизации не принят", "Логин или пароль отклонён"):
+            reason = str(exc)
+        lines.append(f"❌ {stage}: {reason}")
     return lines
 
 

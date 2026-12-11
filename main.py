@@ -840,7 +840,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 if shared["stop_launch"]:
                     break
                 if len(results) != 4 or not all(line.startswith("✅") for line in results):
-                    await publish("Очередь остановлена: прокси не прошёл UDP-проверку", final=True)
+                    await publish("Очередь остановлена: прокси не прошёл UDP-проверку\n" + "\n".join(results), final=True)
                     return
             await publish(f"Подключение бота #{number} из {len(accounts)}")
             if shared["stop_launch"]:
@@ -859,13 +859,15 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 entry = {"process": process, "status": status, "nick": nick,
                          "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "tutorial_enabled": tutorial}
                 entries[number] = entry
-                deadline = asyncio.get_running_loop().time() + 60
+                timeout_seconds = 60
+                deadline = asyncio.get_running_loop().time() + timeout_seconds
                 while not shared["stop_launch"] and process.poll() is None:
                     await publish(f"Подключение бота #{number} из {len(accounts)}")
                     state = read_state(entry)
                     details = read_status(entry)
                     if details.get("server_queue"):
-                        deadline = asyncio.get_running_loop().time() + 600
+                        timeout_seconds = 600
+                        deadline = asyncio.get_running_loop().time() + timeout_seconds
                         await publish(f"Бот #{number} ожидает очередь сервера")
                     if state in ("authenticated", "submitted"):
                         if reg:
@@ -877,7 +879,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                         await stop_process(entry)
                         break
                     if asyncio.get_running_loop().time() >= deadline:
-                        entry["launch_timeout"] = True
+                        entry["launch_timeout"] = timeout_seconds
                         await stop_process(entry)
                         break
                     await asyncio.sleep(1)
@@ -1159,7 +1161,7 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                 info["event"] = "проверка прокси"
                 results = await asyncio.to_thread(configured_test, proxy)
                 if len(results) != 4 or not all(line.startswith("✅") for line in results):
-                    await fatal_stop("прокси не прошёл UDP-проверку")
+                    await fatal_stop("прокси не прошёл UDP-проверку: " + (results[-1] if results else "нет результата"))
                     return
             info["event"] = "подключение"
             try:
@@ -1176,13 +1178,15 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                 entry = {"process": process, "status": status, "nick": nick, "endpoint": f"{ip}:{port}",
                          "proxy": bool(proxy), "tutorial_enabled": False, "levelup": True, "levelup_info": info}
                 entries[number] = entry
-                deadline = loop.time() + 90
+                timeout_seconds = 90
+                deadline = loop.time() + timeout_seconds
                 while not levelup_halted(shared, info) and process.poll() is None:
                     state = read_state(entry)
                     details = read_status(entry)
                     if details.get("server_queue"):
                         info.update(server_queue=True, event="ожидает в очереди сервера")
-                        deadline = loop.time() + 600
+                        timeout_seconds = 600
+                        deadline = loop.time() + timeout_seconds
                     else:
                         info["server_queue"] = False
                     if state in LEVELUP_ONLINE:
@@ -1196,7 +1200,7 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                     elif online_at is None:
                         info["event"] = "подключение"
                         if loop.time() >= deadline:
-                            entry["launch_timeout"] = True
+                            entry["launch_timeout"] = timeout_seconds
                             break
                     else:
                         info.update(online=False, event="переподключение")
@@ -1209,7 +1213,7 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
             if levelup_halted(shared, info):
                 info["event"] = "остановлен"
                 return
-            reason = str(failure.get("reason") or state)[:100]
+            reason = str(failure.get("reason") or (f"тайм-аут входа ({entry['launch_timeout']} сек.)" if process is not None and entry.get("launch_timeout") else state))[:100]
             fatal = None
             if state == "registration_required":
                 fatal = "аккаунт не зарегистрирован — запустите заново и вместо пароля укажите «-»"
@@ -1402,8 +1406,8 @@ def format_status(number, entry):
         heading = "🟢 Авторизован — ожидаются игровые данные"
     elif state in ("idle", "registering", "logging_in", "submitted"):
         heading = "🟡 Соединение установлено — ожидание игровых данных"
-    elif state in ("connecting",):
-        heading = "🟡 Подключение"
+    elif state == "connecting":
+        heading = "🟡 Подключение / восстановление" if details.get("failure") else "🟡 Подключение"
     else:
         heading = "🔴 " + labels.get(state, "Неизвестное состояние")
     route = "SOCKS5" if entry.get("proxy") else "напрямую"
@@ -1412,6 +1416,8 @@ def format_status(number, entry):
              "Авторизация: " + labels.get(state, "Неизвестное состояние")]
     if state == "submitted" and in_world:
         lines[-1] += " (игровые данные уже получены)"
+    if details.get("server_queue"):
+        lines.append("Ожидание в очереди сервера")
     if details.get("spawn_queued") and not in_world:
         lines.append("Запрос спавна передан движку")
     if details.get("spawn_options") is not None:
@@ -1420,7 +1426,7 @@ def format_status(number, entry):
     if isinstance(failure, dict):
         lines.append(f"Ошибка: {failure.get('stage', '?')} — {failure.get('reason', '?')}"[:350])
     if entry.get("launch_timeout"):
-        lines.append("Превышено время ожидания входа (60 сек.)")
+        lines.append(f"Превышено время ожидания входа ({entry['launch_timeout']} сек.)")
     if entry.get("levelup"):
         lines.extend(["", levelup_summary(entry, details)])
     else:

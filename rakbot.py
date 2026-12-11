@@ -691,9 +691,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onconnect", sync=True)
     def on_connected(api):
-        nonlocal network_failure, world_seen
+        nonlocal network_failure, last_failure, world_seen
         with lock:
             network_failure = None
+            last_failure = None
             world_seen = False
             note("INIT_GAME получен: сетевое соединение установлено")
 
@@ -750,6 +751,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     @emitter.on("disconnect", sync=True)
     def on_disconnect(api):
         nonlocal spawn_options, spawn_queued, server_position, network_failure, last_failure
+        nonlocal server_queue, server_queue_text
         nonlocal tutorial_seen, tutorial_quest_active, tutorial_skip_attempted, tutorial_skip_error
         nonlocal tutorial_confirmation_attempted, tutorial_confirmation_sent
         nonlocal tutorial_task, tutorial_walk_attempted, tutorial_walk_state
@@ -759,6 +761,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         nonlocal race_checkpoint, nearby_labels, nearby_pickups, pickup_scan, next_label_scan, world_seen
         with lock:
             world_seen = False
+            server_queue = False
+            server_queue_text = None
             if walker is not None:
                 walker.reset()
             frozen = checkpoint = inventory = character = control_result = players_view = None
@@ -778,7 +782,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             tutorial_task = None
             tutorial_walk_attempted = False
             tutorial_interaction_attempted = False
-            transport_diagnostics.clear()
+            if transport_diagnostics is not None:
+                transport_diagnostics.clear()
             tutorial_walk_state = "waiting_checkpoint"
             tutorial_last_point = tutorial_npc = tutorial_npc_answered = None
             if network_failure is None:
@@ -938,21 +943,21 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     last_snapshot_at = 0.0
     state_path = status.with_name("state.json")
 
-    def report(state):
+    def report(state, force=False):
         nonlocal last_report, last_state, last_snapshot_at, world_seen
         now = time.monotonic()
         with lock:
             if state in ("authenticated", "submitted") and server_position is not None and tutorial_task:
                 world_seen = True
             in_world = state in ("authenticated", "submitted") and world_seen
-        summary = (state, in_world)
+            summary = (state, in_world, tuple(last_failure.items()) if last_failure else None, server_queue)
         changed = summary != last_state
         if changed:
             state_tmp = state_path.with_suffix(".tmp")
             state_tmp.write_text(json.dumps({"state": state, "in_world": in_world}, separators=(",", ":")))
             state_tmp.replace(state_path)
             last_state = summary
-        elif now - last_snapshot_at < (5.0 if walker is not None else 3.0):
+        elif not force and now - last_snapshot_at < (5.0 if walker is not None else 3.0):
             return
         last_snapshot_at = now
         if cbt2:
@@ -971,6 +976,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         tmp = status.with_suffix(".tmp")
         with lock:
             details = {"state": state, "in_world": in_world, "failure": last_failure, "spawn_options": spawn_options,
+                       "server_queue": server_queue, "server_queue_text": server_queue_text,
                        "tutorial_task": tutorial_task if tutorial else None,
                        "tutorial_trace": list(tutorial_trace) if tutorial else [],
                        "tutorial_transport": transport_diagnostics.snapshot() if tutorial else None,
@@ -1015,6 +1021,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     bot = None
     try:
+        note("Настройка транспорта: " + ("SOCKS5 / UDP" if proxy else "прямое соединение"))
         report("connecting")
         try:
             bot = HeadlessBot(
@@ -1026,10 +1033,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     enabled=True, auto_login=(mode == "existing"), password=account["password"]
                 ),
             )
-        except Exception:
+        except Exception as exc:
             if not proxy:
                 raise
-            record_failure("transport_error", "proxy", "Не удалось настроить SOCKS5-прокси с UDP")
+            record_failure("transport_error", "proxy", "Не удалось настроить SOCKS5-прокси с UDP: " + type(exc).__name__)
             report("transport_error")
             return 1
         if cbt2:
@@ -1070,6 +1077,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 original_handle(packet)
 
         bot.session.registration.handle = handle_auth
+        note("Начато сетевое рукопожатие")
+        report("connecting", force=True)
         if not bot.api.connect():
             if not (bot.session.is_reconnecting() or bot.session.is_handshake_recovery_pending()):
                 report(network_failure or "connection_failed")
