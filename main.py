@@ -718,7 +718,97 @@ def reg_summary(reg):
     )
 
 
+async def run_cbt2_batch(shared, accounts, ip, port, progress):
+    """Стартовать CBT-2 ботов параллельной очередью с шагом 10 секунд.
+
+    После подтверждения входа сохраняем ник/пароль без запроса /mm;
+    соединение оставляем активным.
+    """
+    entries = shared["bots"]
+    total = len(accounts)
+    stagger = 10
+    loop = asyncio.get_running_loop()
+
+    async def publish(header):
+        reg = shared.get("reg") or {}
+        text = (
+            "🧪 CBT-2\n\n" + header + "\n\n"
+            + f"Сервер: {ip}:{port}\nЗапущено: {shared.get('batch_attempted', 0)}/{total}\n"
+            + f"Вошло и сохранено: {reg.get('created', 0)}/{total}\n"
+            + f"Ошибок: {reg.get('failed', 0)}\n"
+            + f"Записей в accounts.json: {registry.count()}"
+        )
+        try:
+            await progress.edit_text(text)
+        except TelegramError:
+            pass
+
+    async def launch_and_watch(number, nick, _password):
+        if number > 1:
+            deadline = loop.time() + stagger * (number - 1)
+            while not shared["stop_launch"] and loop.time() < deadline:
+                await asyncio.sleep(min(1, max(0, deadline - loop.time())))
+        if shared["stop_launch"]:
+            return
+        snapshot = resource_snapshot(shared)
+        if snapshot is not None and snapshot[-1] == 0:
+            shared["stop_launch"] = True
+            await publish("Очередь остановлена: недостаточно свободной RAM с учётом резерва")
+            return
+        shared["batch_attempted"] = number
+        reg = shared.get("reg") or {}
+        reg["current"] = nick
+        await publish(f"Запуск бота #{number} из {total}")
+        try:
+            process, status = await asyncio.to_thread(
+                rakbot.launch, ip, port, nick, "auto", None, None, False, False, False, True
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).error("CBT-2 launch failed: %s", type(exc).__name__)
+            reg["failed"] = reg.get("failed", 0) + 1
+            await publish(f"Не удалось запустить бота #{number}")
+            return
+        entry = {"process": process, "status": status, "nick": nick,
+                 "endpoint": f"{ip}:{port}", "proxy": False, "tutorial_enabled": False,
+                 "cbt2": True}
+        entries[number] = entry
+        timeout = loop.time() + 120
+        saved = False
+        while not shared["stop_launch"] and process.poll() is None and loop.time() < timeout:
+            state = read_state(entry)
+            if state in ("authenticated", "submitted"):
+                try:
+                    profile = json.loads(rakbot.profile_path(ip, port, nick).read_text(encoding="utf-8"))
+                    password = profile.get("password")
+                except (OSError, ValueError, TypeError):
+                    password = None
+                if password:
+                    registry.add(nick, password, None, ip, port, state,
+                                 time.strftime("%d.%m.%Y %H:%M:%S"),
+                                 id_source="not_requested")
+                    reg["created"] = reg.get("created", 0) + 1
+                    saved = True
+                break
+            if state in ("timeout", "closed", "error", "registration_required", "nickname_taken",
+                         "connection_failed", "disconnected", "stopped", "handshake_timeout",
+                         "connection_rejected", "transport_error", "server_timeout"):
+                break
+            await asyncio.sleep(1)
+        if not saved:
+            reg["failed"] = reg.get("failed", 0) + 1
+        await publish(f"Бот #{number}: " + ("вошёл, данные сохранены; соединение оставлено" if saved else "не удалось подтвердить вход"))
+
+    try:
+        await asyncio.gather(*(launch_and_watch(n, nick, pw) for n, (nick, pw) in enumerate(accounts, 1)))
+        await publish("Запуск остановлен" if shared["stop_launch"] else "Очередь CBT-2 завершена")
+    finally:
+        accounts.clear()
+
+
 async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tutorial=False, cbt2=False):
+    if cbt2:
+        await run_cbt2_batch(shared, accounts, ip, port, progress)
+        return
     entries = shared["bots"]
     previous = progress.text
 
@@ -762,7 +852,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 reg["current"] = nick
                 await publish(f"Регистрация #{number} из {len(accounts)}")
             try:
-                process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, mode, password, proxy, tutorial, bool(reg), False, cbt2)
+                process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, mode, password, proxy, tutorial, bool(reg) and not cbt2, False, cbt2)
             except Exception as exc:
                 logging.getLogger(__name__).error("RakBot launch failed: %s", type(exc).__name__)
             else:
