@@ -1019,7 +1019,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         try:
             bot = HeadlessBot(
                 account["ip"], account["port"], account["nick"],
-                sync_scheduler=PlayerSyncScheduler(), fps=10 if cbt2 else 20 if levelup else 50,
+                sync_scheduler=PlayerSyncScheduler(), fps=1 if cbt2 else 20 if levelup else 50,
                 proxy_address=proxy,
                 json_ui=JsonUIConfig(console_output=False),
                 registration=RegistrationConfig(
@@ -1102,8 +1102,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             note("Выбор спавна отклонён: ID не подтверждён меню")
                 auth_state = bot.session.registration.status()["state"]
                 if cbt2:
+                    # CBT-2 idle client: минимальная частота обновления и редкий опрос.
+                    # Это снижает CPU/обработку циклов, но не задаёт лимит RSS.
                     report(auth_state)
-                    time.sleep(2)
+                    time.sleep(5)
                     continue
                 if auth_state in ("authenticated", "submitted") and world_seen:
                     with lock:
